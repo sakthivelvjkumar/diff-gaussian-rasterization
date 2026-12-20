@@ -174,7 +174,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered,
-	bool antialiasing)
+	bool antialiasing,
+	bool tina)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P)
@@ -244,6 +245,20 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0)
 		return;
 
+	float opacity = opacities[idx];
+	float4 local_conic_opacity = { conic.x, conic.y, conic.z, opacity * h_convolution_scaling };
+
+	uint32_t touched = 0;
+	if (tina)
+	{
+		for (uint32_t y = rect_min.y; y < rect_max.y; ++y)
+			for (uint32_t x = rect_min.x; x < rect_max.x; ++x)
+				touched += tinaTileIntersects(point_image, local_conic_opacity, x, y, W, H);
+	}
+	else
+	{
+		touched = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
+	}
 	// If colors have been precomputed, use them, otherwise convert
 	// spherical harmonics coefficients to RGB color.
 	if (colors_precomp == nullptr)
@@ -259,13 +274,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	radii[idx] = my_radius;
 	points_xy_image[idx] = point_image;
 	// Inverse 2D covariance and opacity neatly pack into one float4
-	float opacity = opacities[idx];
-
-
-	conic_opacity[idx] = { conic.x, conic.y, conic.z, opacity * h_convolution_scaling };
-
-
-	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
+	conic_opacity[idx] = local_conic_opacity;
+	tiles_touched[idx] = touched;
 }
 
 // Main rasterization method. Collaboratively works on one tile per
@@ -451,7 +461,8 @@ void FORWARD::preprocess(int P, int D, int M,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered,
-	bool antialiasing)
+	bool antialiasing,
+	bool tina)
 {
 	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
 		P, D, M,
@@ -479,6 +490,7 @@ void FORWARD::preprocess(int P, int D, int M,
 		grid,
 		tiles_touched,
 		prefiltered,
-		antialiasing
+		antialiasing,
+		tina
 		);
 }

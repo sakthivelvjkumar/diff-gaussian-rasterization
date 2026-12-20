@@ -14,6 +14,7 @@
 
 #include "config.h"
 #include "stdio.h"
+#include <float.h>
 
 #define BLOCK_SIZE (BLOCK_X * BLOCK_Y)
 #define NUM_WARPS (BLOCK_SIZE/32)
@@ -64,6 +65,78 @@ __forceinline__ __device__ void getRect(const float2 p, int2 ext_rect, uint2& re
 		min(grid.x, max((int)0, (int)((p.x + ext_rect.x + BLOCK_X - 1) / BLOCK_X))),
 		min(grid.y, max((int)0, (int)((p.y + ext_rect.y + BLOCK_Y - 1) / BLOCK_Y)))
 	};
+}
+
+// Return the value of the projected Gaussian's quadratic form at a pixel.
+// conic = (A, B, C, opacity) represents
+//     q(x, y) = A*x^2 + 2*B*x*y + C*y^2.
+__forceinline__ __device__ float tinaConicValue(const float4 conic, const float dx, const float dy)
+{
+	return conic.x * dx * dx + 2.0f * conic.y * dx * dy + conic.z * dy * dy;
+}
+
+// GenAI-assisted (OpenAI Codex): TINA conservatively determines whether any
+// pixel center in a tile can pass
+// the renderer's alpha >= 1/255 cutoff. We minimize the positive-definite
+// conic over the continuous rectangle spanning the tile's pixel centers. A
+// continuous rectangle can only produce false positives relative to the
+// discrete pixels, never false negatives.
+__forceinline__ __device__ bool tinaTileIntersects(
+	const float2 mean,
+	const float4 conic_opacity,
+	const uint32_t tile_x,
+	const uint32_t tile_y,
+	const int W,
+	const int H)
+{
+	constexpr float alpha_cutoff = 1.0f / 255.0f;
+	const float opacity = conic_opacity.w;
+	if (!(opacity >= alpha_cutoff) ||
+		!(conic_opacity.x > 0.0f) || !(conic_opacity.z > 0.0f))
+		return false;
+
+	const float x0 = static_cast<float>(tile_x * BLOCK_X);
+	const float y0 = static_cast<float>(tile_y * BLOCK_Y);
+	const float x1 = static_cast<float>(min(static_cast<int>((tile_x + 1) * BLOCK_X) - 1, W - 1));
+	const float y1 = static_cast<float>(min(static_cast<int>((tile_y + 1) * BLOCK_Y) - 1, H - 1));
+
+	if (x1 < x0 || y1 < y0)
+		return false;
+
+	const float dx0 = x0 - mean.x;
+	const float dx1 = x1 - mean.x;
+	const float dy0 = y0 - mean.y;
+	const float dy1 = y1 - mean.y;
+
+	float q_min;
+	if (dx0 <= 0.0f && dx1 >= 0.0f && dy0 <= 0.0f && dy1 >= 0.0f)
+	{
+		q_min = 0.0f;
+	}
+	else
+	{
+		q_min = FLT_MAX;
+
+		// Minimize along both vertical edges. For fixed dx, the stationary
+		// point is dy = -B*dx/C; clamping also covers both corners.
+		float dy = min(dy1, max(dy0, -conic_opacity.y * dx0 / conic_opacity.z));
+		q_min = min(q_min, tinaConicValue(conic_opacity, dx0, dy));
+		dy = min(dy1, max(dy0, -conic_opacity.y * dx1 / conic_opacity.z));
+		q_min = min(q_min, tinaConicValue(conic_opacity, dx1, dy));
+
+		// Minimize along both horizontal edges. For fixed dy, the stationary
+		// point is dx = -B*dy/A.
+		float dx = min(dx1, max(dx0, -conic_opacity.y * dy0 / conic_opacity.x));
+		q_min = min(q_min, tinaConicValue(conic_opacity, dx, dy0));
+		dx = min(dx1, max(dx0, -conic_opacity.y * dy1 / conic_opacity.x));
+		q_min = min(q_min, tinaConicValue(conic_opacity, dx, dy1));
+	}
+
+	// opacity * exp(-q/2) >= 1/255  <=>  q <= 2*log(255*opacity).
+	// A small tolerance protects tangent cases from round-off disagreement
+	// between the counting and emission kernels.
+	const float q_cutoff = 2.0f * logf(255.0f * opacity);
+	return q_min <= q_cutoff + 1.0e-4f;
 }
 
 

@@ -77,20 +77,24 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.campos,
             raster_settings.prefiltered,
             raster_settings.antialiasing,
+            raster_settings.tina,
             raster_settings.debug
         )
 
         # Invoke C++/CUDA rasterizer
         num_rendered, color, radii, geomBuffer, binningBuffer, imgBuffer, invdepths = _C.rasterize_gaussians(*args)
+        # GenAI-assisted (OpenAI Codex): expose assignment work for TINA's
+        # controlled baseline comparison without changing differentiability.
+        tile_pairs = means3D.new_tensor(num_rendered, dtype=torch.int64)
 
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
         ctx.save_for_backward(colors_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, opacities, geomBuffer, binningBuffer, imgBuffer)
-        return color, radii, invdepths
+        return color, radii, invdepths, tile_pairs
 
     @staticmethod
-    def backward(ctx, grad_out_color, _, grad_out_depth):
+    def backward(ctx, grad_out_color, _, grad_out_depth, _grad_tile_pairs):
 
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
@@ -154,6 +158,7 @@ class GaussianRasterizationSettings(NamedTuple):
     prefiltered : bool
     debug : bool
     antialiasing : bool
+    tina : bool = False
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):

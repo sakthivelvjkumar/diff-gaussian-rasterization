@@ -75,7 +75,11 @@ __global__ void duplicateWithKeys(
 	uint64_t* gaussian_keys_unsorted,
 	uint32_t* gaussian_values_unsorted,
 	int* radii,
-	dim3 grid)
+	const float4* conic_opacity,
+	dim3 grid,
+	const int W,
+	const int H,
+	const bool tina)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P)
@@ -99,6 +103,10 @@ __global__ void duplicateWithKeys(
 		{
 			for (int x = rect_min.x; x < rect_max.x; x++)
 			{
+				// GenAI-assisted (OpenAI Codex): emit exactly the tiles counted
+				// by TINA in preprocessCUDA.
+				if (tina && !tinaTileIntersects(points_xy[idx], conic_opacity[idx], x, y, W, H))
+					continue;
 				uint64_t key = y * grid.x + x;
 				key <<= 32;
 				key |= *((uint32_t*)&depths[idx]);
@@ -218,6 +226,7 @@ int CudaRasterizer::Rasterizer::forward(
 	float* out_color,
 	float* depth,
 	bool antialiasing,
+	bool tina,
 	int* radii,
 	bool debug)
 {
@@ -272,7 +281,8 @@ int CudaRasterizer::Rasterizer::forward(
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered,
-		antialiasing
+		antialiasing,
+		tina
 	), debug)
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
@@ -297,7 +307,11 @@ int CudaRasterizer::Rasterizer::forward(
 		binningState.point_list_keys_unsorted,
 		binningState.point_list_unsorted,
 		radii,
-		tile_grid)
+		geomState.conic_opacity,
+		tile_grid,
+		width,
+		height,
+		tina)
 	CHECK_CUDA(, debug)
 
 	int bit = getHigherMsb(tile_grid.x * tile_grid.y);
